@@ -174,6 +174,8 @@ class FMPDataFetcher:
                     logger.debug(f"API error for {endpoint}: {data.get('Error Message')}")
                     return None
                 elif isinstance(data, list) and len(data) == 0:
+                    if endpoint in ('earning_calendar', 'earnings-calendar'):
+                        return []
                     logger.debug(f"Empty data array from {endpoint}")
                     return None
                 
@@ -308,7 +310,10 @@ class FMPDataFetcher:
             logger.warning(f"No earnings surprise data found for {symbol}")
             return None
     
-    def get_earnings_calendar(self, from_date: str, to_date: str, target_symbols: List[str] = None, us_only: bool = True) -> List[Dict]:
+    def get_earnings_calendar(
+        self, from_date: str, to_date: str, target_symbols: List[str] = None,
+        us_only: bool = True, *, distinguish_failure: bool = False,
+    ) -> Optional[List[Dict]]:
         """
         決算カレンダーをBulk取得 (Premium+ plan required)
         90日を超える期間は自動的に分割
@@ -376,6 +381,7 @@ class FMPDataFetcher:
         # 期間が90日を超える場合は分割
         max_days = 30  # 30日ごとに分割（安全マージン）
         all_data = []
+        calendar_received = False
         
         current_start = start_dt
         while current_start < end_dt:
@@ -411,6 +417,8 @@ class FMPDataFetcher:
             
             # データ統合: v3をベースにv4のデータで補完
             logger.debug(f"Merging v3 ({len(v3_data) if v3_data else 0}) and v4 ({len(v4_data) if v4_data else 0}) data")
+            if isinstance(v3_data, list) or isinstance(v4_data, list):
+                calendar_received = True
             chunk_data = self._merge_earnings_data(v3_data, v4_data)
             logger.debug(f"Merged result: {len(chunk_data) if chunk_data else 0} records")
             if chunk_data and len(chunk_data) > 0:
@@ -433,7 +441,11 @@ class FMPDataFetcher:
         
         if len(all_data) == 0:
             logger.warning("earnings-calendar endpoint returned no data, trying alternative method")
-            return self._get_earnings_calendar_alternative(from_date, to_date, target_symbols, us_only)
+            alternative = self._get_earnings_calendar_alternative(from_date, to_date, target_symbols, us_only)
+            # An empty fallback cannot establish that the bulk calendar was available.
+            if distinguish_failure and not alternative and not calendar_received:
+                return None
+            return alternative
         
         # 特定銘柄のみ要求されている場合はフィルタリング
         if target_symbols:
