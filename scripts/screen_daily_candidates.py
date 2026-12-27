@@ -92,9 +92,18 @@ def ensure_output_directory(dir_path: str) -> None:
         os.makedirs(dir_path, exist_ok=True)
 
 
-def get_output_filename(date_str: str) -> str:
-    """Get output filename for given date"""
-    return f'daily_candidates_{date_str}.csv'
+def get_output_filename(date_str: str, timing: Optional[str] = None) -> str:
+    """Key window screens by report session, even when AMC trades tomorrow."""
+    if timing not in (None, 'bmo', 'amc'):
+        raise ValueError("Unknown screen window")
+    suffix = f'_{timing}' if timing else ''
+    return f'daily_candidates_{date_str}{suffix}.csv'
+
+
+def window_trade_date(session: str, timing: str) -> str:
+    if timing == 'amc':
+        return (pd.Timestamp(session) + pd.offsets.BDay(1)).strftime('%Y-%m-%d')
+    return session
 
 
 def _fetch_earnings_for_date(data_fetcher, date_str, target_symbols):
@@ -168,11 +177,10 @@ def _filter_lightweight(
 
     timing_filter: 'bmo' or 'amc'
     """
+    trade_date = window_trade_date(date_str, timing_filter)
     if timing_filter == 'amc':
-        trade_date = (pd.Timestamp(date_str) + pd.offsets.BDay(1)).strftime('%Y-%m-%d')
         include_timing = lambda t: t != 'BeforeMarket'
     else:  # bmo
-        trade_date = date_str
         include_timing = lambda t: t == 'BeforeMarket'
 
     candidates = []
@@ -211,10 +219,10 @@ def _filter_lightweight(
             (pd.Timestamp(date_str) - pd.Timedelta(days=5)).strftime('%Y-%m-%d'),
             date_str,
         )
-        prev_close = 0
-        if hist is not None and not hist.empty:
-            close_col = 'Close' if 'Close' in hist.columns else 'close'
-            prev_close = float(hist.iloc[-1][close_col])
+        if hist is None or hist.empty:
+            raise RuntimeError('Missing price history for screen candidate')
+        close_col = 'Close' if 'Close' in hist.columns else 'close'
+        prev_close = float(hist.iloc[-1][close_col])
 
         if prev_close < args.min_price:
             continue
@@ -267,6 +275,8 @@ def screen_candidates(
             min_market_cap=args.min_market_cap * 1e9,
         )
 
+    if not target_symbols and getattr(args, "market_timing", None) in ("bmo", "amc"):
+        raise RuntimeError("Missing screening universe")
     if target_symbols is None:
         print("WARNING: FMP screener returned no symbols. Aborting screening.")
         return []
@@ -282,6 +292,9 @@ def screen_candidates(
             end_date=date_str,
             target_symbols=list(target_symbols),
         )
+        if (not isinstance(earnings_data, dict) or earnings_data.get('fetch_failed')
+                or not isinstance(earnings_data.get('earnings'), list)):
+            raise RuntimeError("Missing earnings input")
         prev_bday = date_str
     else:
         # Default/backtest: fetch prev bday + today for AMC→today trade coverage
@@ -340,7 +353,8 @@ def screen_candidates(
     return _build_scored_candidates(filtered_candidates, date_str)
 
 
-def save_candidates_to_csv(candidates: List[Dict[str, Any]], output_path: str) -> None:
+def save_candidates_to_csv(candidates: List[Dict[str, Any]], output_path: str,
+                           timing: Optional[str] = None, session: Optional[str] = None) -> None:
     """Save candidates to CSV file"""
     if not candidates:
         # Create empty CSV with headers
@@ -357,6 +371,10 @@ def save_candidates_to_csv(candidates: List[Dict[str, Any]], output_path: str) -
         # Only include columns that exist
         df = df[[col for col in column_order if col in df.columns]]
 
+    if timing:
+        df['session'] = session
+        df['window'] = timing
+        df['trade_date'] = df['date']
     df.to_csv(output_path, index=False)
 
 
@@ -386,11 +404,11 @@ def main():
     candidates = screen_candidates(target_date, args)
 
     # Generate output path
-    output_filename = get_output_filename(target_date)
+    output_filename = get_output_filename(target_date, args.market_timing)
     output_path = os.path.join(args.output_dir, output_filename)
 
     # Save to CSV
-    save_candidates_to_csv(candidates, output_path)
+    save_candidates_to_csv(candidates, output_path, args.market_timing, target_date)
 
     print(f"\n=== Results ===")
     print(f"Total candidates: {len(candidates)}")

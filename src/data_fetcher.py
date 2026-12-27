@@ -173,11 +173,16 @@ class DataFetcher:
             buffer_end   = (pd.to_datetime(end_date)   + pd.Timedelta(days=1)).strftime('%Y-%m-%d')
 
             # FMP Bulk APIで一括取得（アメリカ市場のみ）
-            fmp_data = self.fmp_fetcher.get_earnings_calendar(buffer_start, buffer_end, target_symbols=target_symbols, us_only=True)
+            fmp_data = self.fmp_fetcher.get_earnings_calendar(
+                buffer_start, buffer_end, target_symbols=target_symbols, us_only=True,
+                distinguish_failure=True,
+            )
 
+            if fmp_data == []:
+                return {'earnings': []}
             if not fmp_data:
                 print("FMP決算データの取得に失敗しました")
-                return {'earnings': []}
+                return {'earnings': [], 'fetch_failed': True}
 
             # FMPデータを標準形式に変換
             processed_df = self.fmp_fetcher.process_earnings_data(fmp_data)
@@ -221,7 +226,7 @@ class DataFetcher:
         """EODHDから決算データを取得。長期間のデータは5年ごとに分割して取得"""
         if not self.api_key:
             print("EODHD APIキーが設定されていません。FMP_API_KEYを設定してください。")
-            return {'earnings': []}
+            return {'earnings': [], 'fetch_failed': True}
         
         try:
             # 開始日と終了日をdatetime型に変換
@@ -250,8 +255,9 @@ class DataFetcher:
                     raise Exception(f"APIエラー: {response.status_code}")
                     
                 data = response.json()
-                if 'earnings' in data:
-                    all_earnings.extend(data['earnings'])
+                if not isinstance(data.get('earnings'), list):
+                    raise ValueError('Missing earnings input')
+                all_earnings.extend(data['earnings'])
                 
                 # 次の期間の開始日を設定
                 current_start = current_end + pd.Timedelta(days=1)

@@ -17,6 +17,8 @@ Usage:
 """
 
 import argparse
+import csv
+from pathlib import Path
 import json
 import logging
 import os
@@ -33,6 +35,7 @@ sys.path.insert(0, project_root)
 sys.path.insert(0, os.path.join(project_root, 'src'))
 
 from filelock import FileLock
+from scripts.screen_daily_candidates import get_output_filename, window_trade_date
 from src.alpaca_order_manager import AlpacaOrderManager
 from src.config import DEFAULTS
 from src.paper_state import (
@@ -267,41 +270,48 @@ def screen_and_save(
     print(f"=== Screen {timing.upper()} candidates ({today}) ===")
     paths = _resolve_state_paths(state_dir, dry_run)
 
-    # Run screener as subprocess
-    cmd = [
-        sys.executable,
-        os.path.join(project_root, 'scripts', 'screen_daily_candidates.py'),
-        '--date', today,
-        '--market_timing', timing,
-        '--verbose',
-    ]
-    print(f"Running: {' '.join(cmd)}")
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    root = (Path(paths.state_dir) / 'screener').resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    filename = get_output_filename(today, timing)
+    with FileLock(str(root / (filename + '.lock')), timeout=330):
+        # Invalidate only this window's unsubmitted rows before a rerun.
+        with FileLock(paths.lock, timeout=30):
+            existing = load_json(paths.pending_entries)
+            kept = [
+                row for row in existing
+                if row.get('screen_session') != today or row.get('timing') != timing
+                or row.get('submission_status') or row.get('submitted_client_order_id')
+            ]
+            if len(kept) != len(existing):
+                save_json_atomic(paths.pending_entries, kept)
 
-    if result.returncode != 0:
-        print(f"Screener failed (exit {result.returncode})")
-        print(result.stderr[:500] if result.stderr else '')
-        return
+        # Never open a previous successful run, even after an exit-zero/no-file run.
+        with tempfile.TemporaryDirectory(dir=root) as staging:
+            cmd = [
+                sys.executable, os.path.join(project_root, 'scripts', 'screen_daily_candidates.py'),
+                '--date', today, '--market_timing', timing, '--output_dir', staging, '--verbose',
+            ]
+            subprocess.run(cmd, capture_output=True, check=True, timeout=300)
+            output = Path(staging) / filename
+            with output.open(newline='') as f:
+                reader = csv.DictReader(f, strict=True)
+                required = {'symbol', 'session', 'window', 'trade_date', 'prev_close', 'entry_price'}
+                if not required.issubset(reader.fieldnames or []):
+                    raise ValueError("Invalid screen header")
+                candidates = list(reader)
+            expected = window_trade_date(today, timing)
+            for row in candidates:
+                if (row['session'] != today or row['window'] != timing
+                        or row['trade_date'] != expected or not (row['symbol'] or '').strip()):
+                    raise ValueError("Invalid screen row or wrong window")
+            output.replace(root / filename)
+        if not candidates:
+            print("No candidates found.")
+            return
+        _save_candidates(candidates, timing, today, paths, dry_run)
 
-    # Read the generated CSV
-    import csv
-    import glob
 
-    # Find the CSV matching today (screener may generate it)
-    csv_pattern = os.path.join(project_root, 'reports', 'screener',
-                               f'daily_candidates_{today}.csv')
-    if not os.path.exists(csv_pattern):
-        print(f"No CSV found at {csv_pattern}")
-        return
-
-    with open(csv_pattern) as f:
-        reader = csv.DictReader(f)
-        candidates = [r for r in reader if r.get('symbol')]
-
-    if not candidates:
-        print("No candidates found.")
-        return
-
+def _save_candidates(candidates, timing, today, paths, dry_run):
     # Build pending entries
     entries = []
     for c in candidates:
@@ -310,6 +320,7 @@ def screen_and_save(
         entry = {
             'symbol': c['symbol'],
             'timing': timing,
+            'screen_session': today,
             'date': trade_date,
             'trade_date': trade_date,
             'prev_close': float(c.get('prev_close', 0)),

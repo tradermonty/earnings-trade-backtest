@@ -374,30 +374,99 @@ class TestExecutePending:
 
 
 class TestScreenAndSave:
+    @pytest.mark.parametrize("order", [('bmo', 'amc'), ('amc', 'bmo')])
+    def test_windows_and_reruns(self, tmp_path, monkeypatch, order):
+        import scripts.paper_auto_entry as runner
+        import scripts.screen_daily_candidates as producer
 
-    def test_dry_run_screen_persists_to_dryrun_state_dir(self, tmp_path, tmp_data_dir):
-        """screen dry-run must persist candidates so execute dry-run can consume them."""
-        import scripts.paper_auto_entry as mod
+        session = '2026-03-03'
+        dry = tmp_path / 'dry'
+        live = tmp_path / 'live'
+        cron = tmp_path / 'cron'
+        cron.mkdir()
+        monkeypatch.chdir(cron)
+        monkeypatch.setattr(runner, 'DRYRUN_STATE_DIR', str(dry))
+        monkeypatch.setattr(runner, 'LIVE_STATE_DIR', str(live))
+        monkeypatch.setattr(runner, 'get_today_str', lambda: session)
+        mode = 'ok'
 
-        reports_dir = tmp_path / 'reports' / 'screener'
-        reports_dir.mkdir(parents=True)
-        csv_path = reports_dir / 'daily_candidates_2026-03-03.csv'
-        csv_path.write_text(
-            "symbol,trade_date,prev_close,entry_price,score,eps_surprise_percent,gap_percent\n"
-            "DRY,2026-03-03,49.0,50.0,70,12.5,2.0\n"
-        )
+        def run(cmd, **kwargs):
+            assert kwargs['check']
+            with patch.object(sys, 'argv', cmd[1:]):
+                args = producer.parse_arguments()
+                assert args.date == session
+                assert os.path.isabs(args.output_dir)
+                timing = args.market_timing
+                if mode == 'missing':
+                    return
+                if mode == 'failure':
+                    raise runner.subprocess.CalledProcessError(1, cmd)
+                reports = [
+                    dict(code=prefix + mode + '.US', before_after_market=window,
+                         report_date=session, percent=12.5, actual=1)
+                    for prefix, window in [('BMO', 'BeforeMarket'), ('AMC', 'AfterMarket')]
+                ]
+                fetcher = Mock()
+                fetcher.get_earnings_data.return_value = {
+                    'earnings': [] if mode == 'empty' else reports}
+                fetcher.get_historical_data.return_value = producer.pd.DataFrame({'Close': [49]})
+                universe = {r['code'][:-3] for r in reports}
+                with patch.object(producer, 'DataFetcher', return_value=fetcher), patch.object(
+                        producer, 'build_target_universe', return_value=(universe, 'fixture')):
+                    assert producer.main() == 0
+                if mode == 'wrong':
+                    path = runner.Path(args.output_dir) / producer.get_output_filename(session, timing)
+                    path.write_text(path.read_text().replace('bmo', 'amc'))
 
-        completed = Mock()
-        completed.returncode = 0
-        completed.stderr = ''
-        with patch.object(mod, 'project_root', str(tmp_path)):
-            with patch.object(mod.subprocess, 'run', return_value=completed):
-                with patch.object(mod, 'get_today_str', return_value='2026-03-03'):
-                    mod.screen_and_save('bmo', dry_run=True, state_dir=tmp_data_dir)
+        monkeypatch.setattr(runner.subprocess, 'run', run)
 
-        with open(os.path.join(tmp_data_dir, 'pending_entries.json')) as f:
-            pending = json.load(f)
-        assert len(pending) == 1
-        assert pending[0]['symbol'] == 'DRY'
-        assert pending[0]['trade_date'] == '2026-03-03'
-        assert pending[0]['eps_surprise_percent'] == 12.5
+        def screen(timing):
+            runner.screen_and_save(timing, dry_run=True)
+
+        pending = dry / 'pending_entries.json'
+        for timing in order:
+            screen(timing)
+        rows = json.loads(pending.read_text())
+        assert {r['symbol']: r['trade_date'] for r in rows} == {
+            'BMOok': session, 'AMCok': '2026-03-04'}
+        assert all(r['eps_surprise_percent'] == 12.5 for r in rows)
+        assert len(list((dry / 'screener').glob('*.csv'))) == 2
+        assert not live.exists() and not list(cron.iterdir())
+
+        mode = 'new'
+        screen('bmo')
+        screen('bmo')
+        rows = json.loads(pending.read_text())
+        assert sorted(r['symbol'] for r in rows) == ['AMCok', 'BMOnew']
+        submitted = dict(rows[-1], symbol='HELD', submission_status='pending')
+        pending.write_text(json.dumps(rows + [submitted]))
+        for mode, error in [('missing', FileNotFoundError), ('wrong', ValueError),
+                            ('failure', runner.subprocess.CalledProcessError)]:
+            with pytest.raises(error):
+                screen('bmo')
+            assert [r['symbol'] for r in json.loads(pending.read_text())] == ['AMCok', 'HELD']
+        mode = 'empty'
+        screen('amc')
+        assert json.loads(pending.read_text()) == [submitted]
+        assert len((dry / 'screener' / 'daily_candidates_2026-03-03_amc.csv').read_text().splitlines()) == 1
+
+    @pytest.mark.parametrize('data', [None, {}, {'earnings': [], 'fetch_failed': True}])
+    def test_missing_window_input_is_not_empty(self, data):
+        from scripts.screen_daily_candidates import screen_candidates
+        fetcher = Mock()
+        fetcher.get_earnings_data.return_value = data
+        with pytest.raises(RuntimeError, match='Missing earnings'):
+            screen_candidates('2026-03-03', Mock(market_timing='bmo'),
+                              data_fetcher=fetcher, target_symbols={'AAA'})
+
+    @pytest.mark.parametrize('response, failed', [(None, True), ([], False)])
+    def test_bulk_calendar_unavailable_vs_empty(self, response, failed):
+        from src.fmp_data_fetcher import FMPDataFetcher
+        from src.data_fetcher import DataFetcher
+        fetcher = DataFetcher.__new__(DataFetcher)
+        fetcher.fmp_fetcher = FMPDataFetcher(api_key='fixture')
+        with patch.object(fetcher.fmp_fetcher, '_make_request', return_value=response), patch.object(
+                fetcher.fmp_fetcher, '_get_earnings_calendar_alternative', return_value=[]):
+            result = fetcher._get_earnings_data_fmp('2026-03-03', '2026-03-03', ['AAA'])
+        assert result.get('fetch_failed', False) is failed
+        assert result['earnings'] == []
