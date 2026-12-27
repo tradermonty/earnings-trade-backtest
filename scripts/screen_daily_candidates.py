@@ -249,6 +249,7 @@ def screen_candidates(
     *,
     data_fetcher: Optional['DataFetcher'] = None,
     target_symbols: Optional[set] = None,
+    require_inputs: bool = False,
 ) -> List[Dict[str, Any]]:
     """Screen for entry candidates on given date.
 
@@ -275,7 +276,7 @@ def screen_candidates(
             min_market_cap=args.min_market_cap * 1e9,
         )
 
-    if not target_symbols and getattr(args, "market_timing", None) in ("bmo", "amc"):
+    if not target_symbols and (require_inputs or getattr(args, "market_timing", None) in ("bmo", "amc")):
         raise RuntimeError("Missing screening universe")
     if target_symbols is None:
         print("WARNING: FMP screener returned no symbols. Aborting screening.")
@@ -292,9 +293,6 @@ def screen_candidates(
             end_date=date_str,
             target_symbols=list(target_symbols),
         )
-        if (not isinstance(earnings_data, dict) or earnings_data.get('fetch_failed')
-                or not isinstance(earnings_data.get('earnings'), list)):
-            raise RuntimeError("Missing earnings input")
         prev_bday = date_str
     else:
         # Default/backtest: fetch prev bday + today for AMC→today trade coverage
@@ -302,6 +300,10 @@ def screen_candidates(
             data_fetcher, date_str, target_symbols,
         )
 
+    if require_inputs or market_timing_arg in ('amc', 'bmo'):
+        if (not isinstance(earnings_data, dict) or earnings_data.get('fetch_failed')
+                or not isinstance(earnings_data.get('earnings'), list)):
+            raise RuntimeError("Missing earnings input")
     if not earnings_data:
         print(f"No earnings data found for {prev_bday} to {date_str}")
         return []
@@ -401,7 +403,7 @@ def main():
     ensure_output_directory(args.output_dir)
 
     # Screen candidates
-    candidates = screen_candidates(target_date, args)
+    candidates = screen_candidates(target_date, args, require_inputs=True)
 
     # Generate output path
     output_filename = get_output_filename(target_date, args.market_timing)

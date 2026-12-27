@@ -445,3 +445,16 @@ class TestCriticalBugRegressions:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize('universe', [None, {'AAA'}])
+def test_daily_cli_does_not_publish_empty_on_failure(tmp_path, monkeypatch, universe):
+    from scripts import screen_daily_candidates as screen
+    monkeypatch.setattr(sys, 'argv', ['screen', '--date', '2026-03-03',
+                                     '--output_dir', str(tmp_path)])
+    with patch.object(screen, 'DataFetcher') as fetcher, patch.object(
+            screen, 'build_target_universe', return_value=(universe, 'fixture')):
+        fetcher.return_value.get_earnings_data.return_value = dict(earnings=[], fetch_failed=True)
+        with pytest.raises(RuntimeError, match='Missing'):
+            screen.main()
+    assert not list(tmp_path.glob('*.csv'))
