@@ -179,7 +179,7 @@ def _filter_lightweight(
     """
     trade_date = window_trade_date(date_str, timing_filter)
     if timing_filter == 'amc':
-        include_timing = lambda t: t != 'BeforeMarket'
+        include_timing = lambda t: t == 'AfterMarket'
     else:  # bmo
         include_timing = lambda t: t == 'BeforeMarket'
 

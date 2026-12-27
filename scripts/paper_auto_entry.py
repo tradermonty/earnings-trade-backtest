@@ -277,9 +277,18 @@ def screen_and_save(
         # Invalidate only this window's unsubmitted rows before a rerun.
         with FileLock(paths.lock, timeout=30):
             existing = load_json(paths.pending_entries)
+            expected = window_trade_date(today, timing)
+
+            def same_screen(row):
+                if row.get('timing') != timing:
+                    return False
+                if row.get('screen_session'):
+                    return row['screen_session'] == today
+                return (row.get('trade_date') or row.get('date')) == expected
+
             kept = [
                 row for row in existing
-                if row.get('screen_session') != today or row.get('timing') != timing
+                if not same_screen(row)
                 or row.get('submission_status') or row.get('submitted_client_order_id')
             ]
             if len(kept) != len(existing):
@@ -299,7 +308,6 @@ def screen_and_save(
                 if not required.issubset(reader.fieldnames or []):
                     raise ValueError("Invalid screen header")
                 candidates = list(reader)
-            expected = window_trade_date(today, timing)
             for row in candidates:
                 if (row['session'] != today or row['window'] != timing
                         or row['trade_date'] != expected or not (row['symbol'] or '').strip()):

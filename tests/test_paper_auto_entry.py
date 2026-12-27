@@ -470,3 +470,34 @@ class TestScreenAndSave:
             result = fetcher._get_earnings_data_fmp('2026-03-03', '2026-03-03', ['AAA'])
         assert result.get('fetch_failed', False) is failed
         assert result['earnings'] == []
+
+
+@pytest.mark.parametrize('failed', [False, True])
+@pytest.mark.parametrize('window,trade', [('bmo','2026-11-17'), ('amc','2026-11-18')])
+def test_upgrade_pending(tmp_path,monkeypatch,failed,window,trade):
+    import scripts.paper_auto_entry as runner
+    pending=tmp_path/'pending_entries.json'
+    old=dict(symbol='OLD',timing=window,date=trade)
+    keep=[dict(old,symbol='HELD',submission_status='pending'),dict(old,date='2026-11-19')]
+    pending.write_text(json.dumps([old]+keep))
+    monkeypatch.setattr(runner,'get_today_str',lambda:'2026-11-17')
+    def run(cmd,**kwargs):
+        if failed:
+            raise runner.subprocess.CalledProcessError(1,cmd)
+        path=runner.Path(cmd[cmd.index('--output_dir')+1])/runner.get_output_filename('2026-11-17',window)
+        path.write_text('symbol,session,window,trade_date,prev_close,entry_price\n')
+    monkeypatch.setattr(runner.subprocess,'run',run)
+    if failed:
+        with pytest.raises(runner.subprocess.CalledProcessError):
+            runner.screen_and_save(window,True,state_dir=str(tmp_path))
+    else:
+        runner.screen_and_save(window,True,state_dir=str(tmp_path))
+    assert json.loads(pending.read_text())==keep
+
+
+def test_unknown_timing_is_not_amc():
+    from scripts import screen_daily_candidates as s
+    fetcher=Mock()
+    fetcher.get_historical_data.return_value=s.pd.DataFrame({'Close':[45]})
+    data=dict(earnings=[dict(code='AAA.US',actual=1,percent=12,before_after_market=None)])
+    assert not s._filter_lightweight(data,fetcher,{'AAA'},Mock(min_price=30,min_surprise=5),'2026-11-17','amc')
